@@ -63,7 +63,7 @@ def prepare_preview(database):
     with transaction(database, write=True) as db:
         for reference in references:
             claim(db, **reference)
-        return open_round(db, references).round_id
+        return open_round(db, references)['round_id']
 
 
 def play_step(base_url, round_id, index, *, discard_reply=False):
@@ -108,16 +108,71 @@ def check_fixture():
                               "sounding_after_steps_7_to_10": statuses, "ordinary_replay_edges": edges}))
 
 
+def prepare_render(database):
+    """Seed one release, claim both seats and open it with the independent speaker."""
+    release = seed(database)["release_id"]
+    references = part_pair(release)
+    with transaction(database, write=True) as db:
+        for reference in references:
+            claim(db, **reference)
+        return open_round(db, references, render=True)["round_id"]
+
+
+def speaker_step(base_url, round_id, path, body, *, discard_reply=False):
+    return request(base_url, path, {**body, "round_id": round_id}, discard_reply=discard_reply)
+
+
+def check_speaker_fixture():
+    with TemporaryDirectory() as directory:
+        database = Path(directory) / "render.sqlite3"
+        round_id = prepare_render(database)
+        with running_endpoint(make_server(database)) as desk:
+            # Acceptances 1..8: A:60 down, B:62 down, pedal down, A:60 up,
+            # B:62 up, pedal up (group 6), A:60 down (group 7), B:65 down (group 8).
+            for path, body in STEPS:
+                speaker_step(desk, round_id, path, body)
+            state = lambda: request(desk, f"/render/state?round_id={round_id}")
+            assert state() == (200, {"round_id": round_id, "sounding": []}), state()
+            status, first = speaker_step(desk, round_id, "/render/apply", {"sequence": 1})
+            assert status == 200 and first["play_sequence"] == 1, first
+            status, second = speaker_step(desk, round_id, "/render/apply", {"sequence": 2})
+            assert status == 200 and second["play_sequence"] == 2, second
+            assert state() == (200, {"round_id": round_id, "sounding": [60, 62]}), state()
+            # Hold group 6 (never applied); group 7 shares 60 and must wait (202).
+            status, pending = speaker_step(desk, round_id, "/render/apply", {"sequence": 7})
+            assert status == 202, pending
+            status, played8 = speaker_step(desk, round_id, "/render/apply", {"sequence": 8})
+            assert status == 200 and played8["play_sequence"] == 3, played8
+            assert state() == (200, {"round_id": round_id, "sounding": [60, 62, 65]}), state()
+            # Play group 6 now that its share-pitch predecessors 1 and 2 played.
+            status, played6 = speaker_step(desk, round_id, "/render/apply", {"sequence": 6})
+            assert status == 200 and played6["play_sequence"] == 4, played6
+            assert [e["kind"] for e in played6["edges"]] == ["stop", "stop"], played6
+            assert state() == (200, {"round_id": round_id, "sounding": [65]}), state()
+            # Group 7 now plays: 60 restarts.
+            status, played7 = speaker_step(desk, round_id, "/render/apply", {"sequence": 7})
+            assert status == 200 and played7["play_sequence"] == 5, played7
+            assert state() == (200, {"round_id": round_id, "sounding": [60, 65]}), state()
+            print(json.dumps({
+                "round_id": round_id,
+                "sounding": state()[1]["sounding"],
+                "first_played": [1, 2, 8, 6, 7],
+                "double_stop_group": played6["sequence"],
+                "restart_group": played7["sequence"],
+            }))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    subcommands.add_parser("check", help="exercise the fixture with two independent ordinary V1 servers")
+    subcommands.add_parser("check", help="exercise the ordinary fixture and the independent-speaker exercise")
     preview = subcommands.add_parser("serve", help="serve an ordinary sample round")
     preview.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1"])
     preview.add_argument("--port", type=int, default=8000)
     options = parser.parse_args()
     if options.command == "check":
         check_fixture()
+        check_speaker_fixture()
         return
     with TemporaryDirectory() as directory:
         database = Path(directory) / "preview.sqlite3"

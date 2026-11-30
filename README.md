@@ -30,6 +30,8 @@ python3 -B -m review.http --db rehearsal.sqlite3 --port 8000
 | POST `/close` | `round_id` | 场次及 `replay_id`。 |
 | POST `/replay` | `round_id`, `replay_id` | 场次、复盘号、首次 `claim_id` 和固定 `edges`。 |
 
+开练另可传布尔值 `render`（默认 `false`）以启用独立扬声场；此时开练结果另带 `policy`，并新增送组、实播、核回与查实响接口。详见 `SPEAKER.md`。
+
 草稿字段示例：
 
 ```json

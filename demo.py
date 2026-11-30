@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -20,6 +21,23 @@ class Api:
             headers={'Content-Type': 'application/json'}, method='POST',
         )
         with urlopen(request, timeout=5) as response:
+            return json.load(response)
+
+    def raw(self, path, **body):
+        """POST and return (status, decoded body) without raising on non-2xx."""
+        request = Request(
+            self.base_url + path, data=json.dumps(body).encode('utf-8'),
+            headers={'Content-Type': 'application/json'}, method='POST',
+        )
+        try:
+            with urlopen(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except HTTPError as error:
+            with error:
+                return error.code, json.load(error)
+
+    def get(self, path):
+        with urlopen(self.base_url + path, timeout=5) as response:
             return json.load(response)
 
     def sounding(self, round_id):

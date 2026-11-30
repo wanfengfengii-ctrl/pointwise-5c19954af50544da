@@ -17,6 +17,7 @@ from score.drafts import save_draft
 from score.notes import BusinessError
 from score.revisions import freeze
 from sound.intake import pedal
+from speaker import render, service
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS drafts (
@@ -85,6 +86,36 @@ CREATE TABLE IF NOT EXISTS replays (
 CREATE TABLE IF NOT EXISTS replay_claims (
     id INTEGER PRIMARY KEY, replay_id INTEGER NOT NULL UNIQUE REFERENCES replays(id)
 );
+CREATE TABLE IF NOT EXISTS round_render (
+    round_id INTEGER PRIMARY KEY REFERENCES rounds(id), render INTEGER NOT NULL CHECK (render IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS render_plan_groups (
+    round_id INTEGER NOT NULL REFERENCES rounds(id), sequence INTEGER NOT NULL,
+    edges TEXT NOT NULL, PRIMARY KEY (round_id, sequence)
+);
+CREATE TABLE IF NOT EXISTS speaker_groups (
+    round_id INTEGER NOT NULL REFERENCES rounds(id), sequence INTEGER NOT NULL,
+    edges TEXT NOT NULL, PRIMARY KEY (round_id, sequence)
+);
+CREATE TABLE IF NOT EXISTS render_sent (
+    round_id INTEGER NOT NULL, sequence INTEGER NOT NULL, PRIMARY KEY (round_id, sequence)
+);
+CREATE TABLE IF NOT EXISTS speaker_receipts (
+    round_id INTEGER NOT NULL REFERENCES rounds(id), sequence INTEGER NOT NULL,
+    play_sequence INTEGER NOT NULL, edges TEXT NOT NULL,
+    PRIMARY KEY (round_id, sequence), UNIQUE (round_id, play_sequence)
+);
+CREATE TABLE IF NOT EXISTS render_collected (
+    round_id INTEGER NOT NULL, sequence INTEGER NOT NULL, PRIMARY KEY (round_id, sequence)
+);
+CREATE TABLE IF NOT EXISTS speaker_sounding (
+    round_id INTEGER NOT NULL REFERENCES rounds(id), pitch INTEGER NOT NULL,
+    PRIMARY KEY (round_id, pitch)
+);
+CREATE TABLE IF NOT EXISTS render_replay_groups (
+    replay_id INTEGER NOT NULL REFERENCES replays(id), play_sequence INTEGER NOT NULL,
+    sequence INTEGER NOT NULL, edges TEXT NOT NULL, PRIMARY KEY (replay_id, play_sequence)
+);
 '''
 
 
@@ -116,20 +147,48 @@ def _freeze_request(db, body):
     return freeze(db, body['draft_id'])
 
 
+def _open_request(db, body):
+    fields = set(body)
+    if fields not in ({'parts'}, {'parts', 'render'}):
+        raise BusinessError('invalid_request', 'open needs parts and an optional render flag', 400)
+    render = body.get('render', False)
+    if type(render) is not bool:
+        raise BusinessError('invalid_request', 'render must be a boolean', 400)
+    return open_round(db, body['parts'], render=render)
+
+
 POST_ROUTES = {
     '/drafts': (save_draft, {'draft_id', 'ranges', 'notes'}),
     '/issue': (issue, {'revision_id'}),
     '/claim': (claim, {'release_id', 'seat'}),
-    '/open': (open_round, {'parts'}),
     '/key': (key, {'round_id', 'seat', 'press_id', 'pitch', 'action'}),
     '/pedal': (pedal, {'round_id', 'action'}),
-    '/close': (close, {'round_id'}),
     '/replay': (replay, {'round_id', 'replay_id'}),
 }
 
+# These return (body, status) so a 202 pending answer can be delivered as-is.
+SERVICE_ROUTES = {
+    '/close': (close, {'round_id'}),
+    '/render/send': (service.send, {'round_id', 'sequence'}),
+    '/render/apply': (service.apply, {'round_id', 'sequence'}),
+    '/render/collect': (service.collect, {'round_id', 'sequence'}),
+}
 
 def _reject_json_constant(value):
     raise ValueError(f'{value} is not a JSON number')
+
+
+def _decimal_query(query_string, label):
+    try:
+        query = parse_qs(query_string, keep_blank_values=True, strict_parsing=True)
+        if set(query) != {'round_id'} or len(query['round_id']) != 1:
+            raise ValueError('missing or duplicate round_id')
+        value = query['round_id'][0]
+        if not value.isascii() or not value.isdecimal():
+            raise ValueError('nondecimal round_id')
+        return int(value)
+    except ValueError as error:
+        raise BusinessError('invalid_request', f'{label} requires one decimal round_id', 400) from error
 
 
 class RehearsalHandler(BaseHTTPRequestHandler):
@@ -170,20 +229,14 @@ class RehearsalHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             target = self._target()
-            if target.path != '/monitor':
+            if target.path not in ('/monitor', '/render/state'):
                 raise BusinessError('unknown_route', 'unknown GET route', 404)
-            try:
-                query = parse_qs(target.query, keep_blank_values=True, strict_parsing=True)
-                if set(query) != {'round_id'} or len(query['round_id']) != 1:
-                    raise ValueError('missing or duplicate round_id')
-                value = query['round_id'][0]
-                if not value.isascii() or not value.isdecimal():
-                    raise ValueError('nondecimal round_id')
-                round_id = int(value)
-            except ValueError as error:
-                raise BusinessError('invalid_request', 'monitor requires one decimal round_id', 400) from error
+            round_id = _decimal_query(target.query, target.path.lstrip('/'))
             with transaction(self.server.database) as db:
-                result = monitor(db, round_id)
+                if target.path == '/render/state':
+                    result = render.state(db, round_id)
+                else:
+                    result = monitor(db, round_id)
         except BusinessError as error:
             self._send_error(error)
             return
@@ -193,14 +246,23 @@ class RehearsalHandler(BaseHTTPRequestHandler):
         try:
             target = self._target()
             route = POST_ROUTES.get(target.path)
-            if route is None and target.path != '/freeze':
+            service_route = SERVICE_ROUTES.get(target.path)
+            if route is None and service_route is None and target.path != '/open' and target.path != '/freeze':
                 raise BusinessError('unknown_route', 'unknown POST route', 404)
             if target.query:
                 raise BusinessError('invalid_request', 'POST parameters belong in the JSON body', 400)
             body = self._read_body()
+            status = 200
             with transaction(self.server.database, write=True) as db:
-                if route is None:
+                if service_route is not None:
+                    handler, fields = service_route
+                    if set(body) != fields:
+                        raise BusinessError('invalid_request', f'expected fields: {", ".join(sorted(fields))}', 400)
+                    result, status = handler(db, **body)
+                elif target.path == '/freeze':
                     result = _freeze_request(db, body)
+                elif target.path == '/open':
+                    result = _open_request(db, body)
                 else:
                     handler, fields = route
                     if set(body) != fields:
@@ -209,7 +271,7 @@ class RehearsalHandler(BaseHTTPRequestHandler):
         except BusinessError as error:
             self._send_error(error)
             return
-        self._send_json(200, result)
+        self._send_json(status, result)
 
     def log_message(self, format, *args):
         if self.server.log_requests:

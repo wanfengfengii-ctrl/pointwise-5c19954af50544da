@@ -7,6 +7,7 @@ from sound.edges import append_edges
 from sound.pedal import apply_pedal, read_held_pitches, read_pedal
 from sound.sequence import allocate_sequence
 from sound.voices import apply_press_change, read_accepted_presses, sync_sounding
+from speaker.plan import is_render_round, record_planned_group
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,8 @@ class KeyChange:
 def _record_effect(db: sqlite3.Connection, round_id: int, sequence: int) -> dict:
     before, after = sync_sounding(db, round_id, read_held_pitches(db, round_id))
     edges = append_edges(db, round_id, sequence, before, after)
+    if is_render_round(db, round_id):
+        record_planned_group(db, round_id, sequence, edges)
     return {'sequence': sequence, 'sounding': sorted(after), 'edges': [asdict(edge) for edge in edges]}
 
 
