@@ -1,0 +1,11 @@
+{
+  "draft_id": "ensemble-lesson",
+  "ranges": {"A": [60, 72], "B": [55, 67]},
+  "notes": [
+    {"seat": "A", "beat": 2, "pitch": 62},
+    {"seat": "B", "beat": 0, "pitch": 60},
+    {"seat": "A", "beat": 0, "pitch": 60},
+    {"seat": "A", "beat": 0, "pitch": 64},
+    {"seat": "B", "beat": 2, "pitch": 58}
+  ]
+}
